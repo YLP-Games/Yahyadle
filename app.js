@@ -1036,16 +1036,17 @@ function songSource(){
 }
 // Daily song: the same for everyone, so it comes from the shared libraries (playlists.json, never a playlist imported on
 // one device) plus Charts, whatever is switched on in Settings, and only songs with a clip
-const SHARED={layla:[],yahya:[]};let dailySongs=null;
+const SHARED={layla:[],yahya:[]};let dailySongs=null,dailySongsKey="";
 function songDailyPool(){
-  if(dailySongs)return dailySongs;
+  const on=SONG.on,ck=[on.layla,on.yahya,on.charts].map(Number).join("")+"|"+SHARED.layla.length+"|"+SHARED.yahya.length;
+  if(dailySongs&&dailySongsKey===ck)return dailySongs;dailySongsKey=ck;
   const m=new Map();
-  for(const [w,who] of [["layla","Layla"],["yahya","Yahya"]])for(const r of SHARED[w]){const k=songKey(r.t,r.a),o=m.get(k);
+  for(const [w,who] of [["layla","Layla"],["yahya","Yahya"]])if(on[w])for(const r of SHARED[w]){const k=songKey(r.t,r.a),o=m.get(k);
     if(!o){m.set(k,{t:r.t,a:r.a,y:r.y,g:r.g,i:r.i,c:r.c,who:[who]});continue}
     if(!o.i&&r.i){o.i=r.i;o.c=r.c}if(!o.who.includes(who))o.who.push(who);
     if(String(r.a).length>String(o.a).length){o.t=r.t;o.a=r.a}if(+r.y&&(!+o.y||+r.y<+o.y))o.y=r.y;if(!o.g&&r.g)o.g=r.g}
   const out=[...m.values()].map(r=>{const x=mkSong(r.t,r.a,r.y,r.g,r.who.length>1?"Both":r.who[0],r.i,r.c);x.who=r.who;return x});
-  for(const r of CHARTS)if(!m.has(songKey(r[0],r[1])))out.push(mkSong(r[0],r[1],r[2],r[3],"Charts",r[4],r[5]));
+  if(on.charts)for(const r of CHARTS)if(!m.has(songKey(r[0],r[1])))out.push(mkSong(r[0],r[1],r[2],r[3],"Charts",r[4],r[5]));
   return dailySongs=out.filter(x=>x.i&&!songBlocked(x.v[0],x.name))}
 const sameSong=(a,b)=>songKey(a.name,a.v[0])===songKey(b.name,b.v[0]);
 // "Remove from my library" (Layla-only songs): gone from Songdle on this device straight away, and queued until it's
