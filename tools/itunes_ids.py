@@ -12,7 +12,8 @@ Fields written per song: "i" = iTunes track ID (0 if not found), "c" = "GB" when
 "y" = earliest release year of that recording (only ever lowered or filled in, never raised).
 
 Songs are looked up through each artist's own catalogue (an artist search, then one lookup for up to 200 of
-their songs), which is far more reliable than song search: that buries real tracks under covers and type beats.
+their songs, and one for the 200 newest if something is still missing), which is far more reliable than song
+search: that buries real tracks under covers and type beats.
 Anything not found that way (e.g. a song filed under a featured artist) falls back to song search.
 """
 import argparse, json, re, sys, time, threading, unicodedata, urllib.parse, urllib.request, urllib.error
@@ -51,6 +52,46 @@ def loose_title(t):
     services (e.g. "California Love - Original Version", "Pull Up N Wreck (& Metro Boomin)")."""
     t = re.sub(r"\s*[(\[][^)\]]*[)\]]", "", norm(t))
     return squash(re.sub(r"\s+-\s+.*$", "", t))
+
+# Words that mark a bracket or " - …" tail as naming a version, and the ones among them (plus filler) that don't say *whose*
+# version it is: "Original Version", "Radio Edit" or "2015 Remaster" is still the song itself.
+VERSION_PART = re.compile(r"\b(remix|rmx|mix|mixed|edit|version|ver|dub|slowed|sped|speed|nightcore|live|acoustic|instrumental|cover|karaoke|rework|bootleg|vip|flip|mashup|demo|draft|piano|restrung|unplugged|re-?recorded)\b")
+PLAIN_WORDS = {"remix", "rmx", "mix", "mixed", "edit", "version", "ver", "re", "original", "official", "main", "full", "radio", "single",
+               "album", "lp", "video", "explicit", "clean", "mono", "stereo", "the", "a"}
+MIXED = re.compile(r"\bmixed\b", re.I)
+
+def version_parts(t):
+    """The brackets and " - …" tails of a title that name a version (not "(feat. …)", "(From …)" or remaster tags)."""
+    t = norm(t)
+    parts = re.findall(r"[(\[]([^()\[\]]*)", t)
+    parts += re.split(r"\s+-\s+", re.sub(r"[(\[][^()\[\]]*[)\]]*", " ", t))[1:]
+    parts = [re.sub(r"(^\s*with|\b(feat|ft|featuring))\b.*$|\b(\d{4}\s+)?(digital(ly)?\s+)?remaster(ed)?(\s+\d{4})?\b", " ", x)
+             for p in parts for x in re.split(r"[;/]", p)]
+    return [p for p in parts if VERSION_PART.search(p)]
+
+def version_words(t):
+    """The words naming a title's version, in order: "Timeless (Tasty Or Not Remix) [Mixed]" -> [tasty, or, not],
+    "Waves - Robin Schulz Radio Edit" -> [robin, schulz], "Beggin - Original Version" -> []."""
+    return [w for p in version_parts(t) for w in squash(p).split() if w not in PLAIN_WORDS]
+
+def same_version(t, a, track, credit, same_length=False):
+    """Whether an iTunes track (title, artist credit) is the remix/version that the song's own title names.
+    - Someone credited on the other copy counts as named there: "Mask Off - Remix" by Future & Kendrick Lamar is
+      "Mask Off (Kendrick Lamar Remix)". But a plain "Remix" isn't the "Tasty Or Not Remix".
+    - Names are compared without spaces, as services write them differently ("Moon Landing Mix", "Moonlanding Mix").
+    - With the same length too, a shorter form of the name ("A.R. Mix", "A.R. Workout Mix") or another description
+      of a live take is fine.
+    - A song that names no version is left to distinct() and best(): "Here I Go Again (1987 Version)" is the hit itself.
+      It just never takes a "(Mixed)" copy, which is a snippet blended into someone's DJ mix."""
+    if not version_parts(t):
+        return not MIXED.search(" ".join(version_parts(track)))
+    mine, theirs = version_words(t), version_words(track)
+    names = lambda title, by: {w for k in credited({"trackName": title, "artistName": by}) for w in k.split()}
+    left = [w for w in mine if w not in theirs and w not in names(track, credit)]
+    right = [w for w in theirs if w not in mine and w not in names(t, a)]
+    if "".join(left) == "".join(right):
+        return True
+    return same_length and bool(mine and theirs) and (not left or not right or ("live" in mine and "live" in theirs))
 
 def artists(a):
     return [k for k in (squash(re.sub(r"^the\s+", "", p.strip())) for p in re.split(SPLIT, norm(a))) if k]
@@ -104,7 +145,8 @@ def candidates(results, t, a, loose=False, hint=None):
     """Results that are this song: same title (ignoring feat./remaster tags) by an artist credited on it.
     With loose=True, titles only have to match once brackets and " - …" tails are dropped; then the length
     has to match the playlist copy too (when known), so an extended mix or live take isn't mistaken for it.
-    A remix/acoustic/live title only matches a track that is also one, and the other way round."""
+    A remix/acoustic/live title only matches a track that is also one, and the other way round; a named one
+    ("Tasty Or Not Remix") only matches that same one."""
     key = loose_title if loose else title_key
     tk, ma = key(t), main_artist(a)
     own_variant = bool(VARIANT.search(t))
@@ -118,7 +160,10 @@ def candidates(results, t, a, loose=False, hint=None):
             continue
         if own_distinct != distinct(r.get("trackName", "")):
             continue
-        if loose and secs and r.get("trackTimeMillis") and abs(r["trackTimeMillis"] / 1000 - secs) > 15:
+        off = abs(r["trackTimeMillis"] / 1000 - secs) if secs and r.get("trackTimeMillis") else None   # seconds, None = unknown
+        if not same_version(t, a, r.get("trackName", ""), r.get("artistName", ""), off is not None and off <= 2):
+            continue
+        if loose and off is not None and off > 15:
             continue
         r["_variant"] = bool(VARIANT.search(r.get("trackName", ""))) and not own_variant
         out.append(r)
@@ -142,6 +187,8 @@ def best(cands, t, hint, a=""):
                 s -= 4
         if r["_variant"]:
             s += 6
+        if MIXED.search(r.get("trackName", "")) and not MIXED.search(t):   # from a DJ mix: only if there's no proper copy
+            s += 3
         if norm(r.get("trackName", "")) == norm(t):
             s -= 2
         if (r.get("collectionArtistName") or "").lower() == "various artists":
@@ -174,13 +221,23 @@ def search_song(t, a, hint):
 
 def artist_catalogues(name, country):
     """Up to 200 songs each from up to 3 artists with exactly this name: the artist's own catalogue (artist search,
-    then a lookup by artist ID) is far more reliable than song or artist-term search, which are full of covers and karaoke."""
+    then a lookup by artist ID) is far more reliable than song or artist-term search, which are full of covers and karaoke.
+    Someone with more songs than that then gives their 200 most recent too, which are mostly different ones (new remixes,
+    DJ mixes). Each list is only fetched when asked for, so that second lookup is just for songs not found by then."""
     want = main_artist(name)
     found = [r for r in itunes({"term": main_artist_raw(name), "entity": "musicArtist", "limit": 10, "country": country})
              if main_artist(r.get("artistName", "")) == want][:3]
+    def songs(r, **sort):
+        return [x for x in itunes({"id": r["artistId"], "entity": "song", "limit": 200, "country": country, **sort}, "lookup")
+                if x.get("wrapperType") == "track"]
+    more = []
     for r in found:
-        yield [x for x in itunes({"id": r["artistId"], "entity": "song", "limit": 200, "country": country}, "lookup")
-               if x.get("wrapperType") == "track"]
+        catalogue = songs(r)
+        if len(catalogue) >= 190:   # full (Apple sometimes leaves a few out of the 200)
+            more.append(r)
+        yield catalogue
+    for r in more:
+        yield songs(r, sort="recent")
 
 def resolve_artist(name, songs, hints):
     """songs: [(key, song)] by one main artist. Returns {key: (trackId, country, year)}."""
